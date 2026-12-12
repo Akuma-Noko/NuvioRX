@@ -19,6 +19,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -43,6 +44,7 @@ import com.nuvio.app.features.servers.ServerStreams
 import com.nuvio.app.features.streams.streamAddonInstanceId
 import com.nuvio.app.features.usenet.UsenetPlayback
 import com.nuvio.app.isIos
+import com.nuvio.app.isAndroidVulkanSupported
 import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
@@ -55,6 +57,32 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
 ) {
     val runtime = this
     val isInPip = rememberIsInPictureInPicture()
+    val deviceSupportsVulkan = isAndroidVulkanSupported()
+    val customButtons = remember(playerSettingsUiState.androidMpvCustomButtons) {
+        runCatching { MpvCustomButtonCodec.decode(playerSettingsUiState.androidMpvCustomButtons).take(8) }
+            .getOrElse { emptyList() }
+    }
+    LaunchedEffect(
+        isIos,
+        playerSettingsUiState.androidAnime4kEnabled,
+        playerSettingsUiState.androidLibmpvVideoOutput,
+        playerSettingsUiState.androidLibmpvVulkanEnabled,
+        deviceSupportsVulkan,
+    ) {
+        if (!isIos &&
+            playerSettingsUiState.androidAnime4kEnabled &&
+            !isAnime4kRendererCompatible(
+                videoOutput = playerSettingsUiState.androidLibmpvVideoOutput,
+                vulkanEnabled = playerSettingsUiState.androidLibmpvVulkanEnabled,
+                deviceSupportsVulkan = deviceSupportsVulkan,
+            )
+        ) {
+            PlayerSettingsRepository.setAndroidAnime4kEnabledWithRendererCompatibility(
+                enabled = true,
+                deviceSupportsVulkan = deviceSupportsVulkan,
+            )
+        }
+    }
     val displayedPositionMs = scrubbingPositionMs ?: playbackSnapshot.positionMs
     val isEpisode = activeSeasonNumber != null && activeEpisodeNumber != null
     val currentGestureFeedback = liveGestureFeedback ?: gestureFeedback
@@ -158,6 +186,16 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             .onSizeChanged { layoutSize = it }
             .onKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown || playerControlsLocked) return@onKeyEvent false
+                val customButton = customButtons.firstOrNull {
+                    it.enabled &&
+                        it.title.isNotBlank() &&
+                        it.script.isNotBlank() &&
+                        it.shortcutKeyCode == event.key.keyCode.toLong()
+                }
+                if (customButton != null) {
+                    playerController?.executeMpvCustomButton(customButton.id)
+                    return@onKeyEvent true
+                }
                 when {
                     event.key == Key.Spacebar -> togglePlayback()
                     event.key == Key.DirectionLeft && playbackGesturesEnabled -> seekBy(-10_000L)
@@ -328,6 +366,22 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                 folded = fold != null,
             )
         }
+        PlayerCustomButtonsOverlay(
+            visible = controlsVisible &&
+                !playerControlsLocked &&
+                !isInPip &&
+                !isIos &&
+                (playbackEngineOverride ?: playerSettingsUiState.androidPlaybackEngine) == AndroidPlaybackEngine.Libmpv &&
+                !playerSettingsUiState.externalPlayerEnabled,
+            buttons = customButtons,
+            onConfigure = {
+                showCustomButtonsSheet = true
+                controlsVisible = true
+            },
+            onButtonClick = { button -> playerController?.executeMpvCustomButton(button.id) },
+            onButtonLongClick = { button -> playerController?.executeMpvCustomButton(button.id, longPress = true) },
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (fold != null) 24.dp else 104.dp),
+        )
     }
     Box(modifier = panelModifier) {
         RenderParty(
@@ -336,7 +390,16 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             modal = !dockPartyPanel,
             panelVisible = showPartyPanel && !isInPip,
         )
-        RenderPlayerModals(displayedPositionMs = displayedPositionMs)
+        RenderPlayerModals(
+            displayedPositionMs = displayedPositionMs,
+            deviceSupportsVulkan = deviceSupportsVulkan,
+        )
+        PlayerCustomButtonsSheet(
+            visible = showCustomButtonsSheet,
+            serializedButtons = playerSettingsUiState.androidMpvCustomButtons,
+            onButtonsChanged = PlayerSettingsRepository::setAndroidMpvCustomButtons,
+            onDismiss = { showCustomButtonsSheet = false },
+        )
     }
 }
 
@@ -423,6 +486,18 @@ private fun PlayerScreenRuntime.RenderPlayerControls(
             } else {
                 null
             },
+            onAnime4kClick = if (
+                !isIos &&
+                (playbackEngineOverride ?: playerSettingsUiState.androidPlaybackEngine) == AndroidPlaybackEngine.Libmpv &&
+                !playerSettingsUiState.externalPlayerEnabled
+            ) {
+                {
+                    showAnime4kSheet = true
+                    controlsVisible = true
+                }
+            } else {
+                null
+            },
             partyActive = partyActive,
             onTogglePlayback = { togglePlayback() },
             onSeekBack = { seekBy(-10_000L) },
@@ -440,6 +515,18 @@ private fun PlayerScreenRuntime.RenderPlayerControls(
             onVideoSettingsClick = if (isIos) {
                 {
                     showVideoSettingsModal = true
+                    controlsVisible = true
+                }
+            } else {
+                null
+            },
+            onPostProcessingClick = if (
+                !isIos &&
+                (playbackEngineOverride ?: playerSettingsUiState.androidPlaybackEngine) == AndroidPlaybackEngine.Libmpv &&
+                !playerSettingsUiState.externalPlayerEnabled
+            ) {
+                {
+                    showPostProcessingSheet = true
                     controlsVisible = true
                 }
             } else {
@@ -634,7 +721,10 @@ private fun BoxScope.RenderPlaybackOverlays(
 }
 
 @Composable
-private fun PlayerScreenRuntime.RenderPlayerModals(displayedPositionMs: Long) {
+private fun PlayerScreenRuntime.RenderPlayerModals(
+    displayedPositionMs: Long,
+    deviceSupportsVulkan: Boolean,
+) {
     PlayerChaptersPanel(
         visible = showChaptersPanel && chapters.isNotEmpty(),
         chapters = chapters,
@@ -745,7 +835,24 @@ private fun PlayerScreenRuntime.RenderPlayerModals(displayedPositionMs: Long) {
         onAutoSyncReload = { loadSubtitleAutoSyncCues(force = true) },
         onSubtitleModalDismissed = { showSubtitleModal = false },
         showVideoSettingsModal = showVideoSettingsModal,
+        showPostProcessingSheet = showPostProcessingSheet,
+        showAnime4kSheet = showAnime4kSheet,
         playerSettings = playerSettingsUiState,
+        onPostProcessingSettingsChanged = PlayerSettingsRepository::setAndroidMpvVideoProcessing,
+        onPostProcessingSheetDismissed = { showPostProcessingSheet = false },
+        onAnime4kEnabledChanged = { enabled ->
+            PlayerSettingsRepository.setAndroidAnime4kEnabledWithRendererCompatibility(
+                enabled = enabled,
+                deviceSupportsVulkan = deviceSupportsVulkan,
+            )
+        },
+        onAnime4kModeChanged = PlayerSettingsRepository::setAndroidAnime4kMode,
+        onAnime4kQualityChanged = PlayerSettingsRepository::setAndroidAnime4kQuality,
+        onAnime4kIn4kChanged = PlayerSettingsRepository::setAndroidAnime4kIn4kEnabled,
+        onAnime4kDarkenChanged = PlayerSettingsRepository::setAndroidAnime4kDarkenEnabled,
+        onAnime4kThinChanged = PlayerSettingsRepository::setAndroidAnime4kThinEnabled,
+        onAnime4kDeblurChanged = PlayerSettingsRepository::setAndroidAnime4kDeblurEnabled,
+        onAnime4kSheetDismissed = { showAnime4kSheet = false },
         onVideoSettingsChanged = {
             playerController?.configureIosVideoOutput(PlayerSettingsRepository.uiState.value)
         },

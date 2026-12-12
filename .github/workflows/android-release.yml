@@ -1,4 +1,4 @@
-name: Build Mobile Release
+name: Build NuvioRx Android Release
 
 on:
   workflow_dispatch:
@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: mobile-release-${{ github.ref }}
+  group: nuviorx-android-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -78,7 +78,7 @@ jobs:
 
           unexpected_changes="$(
             git diff --name-only "${CURRENT_BUMP}..${RELEASE_COMMIT}" \
-              | grep -Ev '^(\.github/workflows/(android-release|update-store-source)\.yml|store(-beta)?\.json|scripts/(build-ios-ipa|generate-release-notes|prepare-ios-dependencies|release-metadata)\.sh|scripts/update-store-source\.py)$' \
+              | grep -Ev '^(\.github/workflows/android-release\.yml|scripts/(generate-release-notes|release-metadata)\.sh)$' \
               || true
           )"
           if [[ -n "${unexpected_changes}" ]]; then
@@ -162,6 +162,9 @@ jobs:
       RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
       RELEASE_PROPERTIES_BASE64: ${{ secrets.NUVIO_LOCAL_PROPERTIES_BASE64 }}
       RELEASE_KEYSTORE_BASE64: ${{ secrets.NUVIO_RELEASE_KEYSTORE_BASE64 }}
+      NUVIO_SUPABASE_URL: ${{ secrets.NUVIO_SUPABASE_URL }}
+      NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
+      NUVIO_SENTRY_DSN: ${{ secrets.NUVIO_SENTRY_DSN }}
 
     steps:
       - name: Check out source
@@ -183,6 +186,17 @@ jobs:
           printf '%s' "${RELEASE_PROPERTIES_BASE64}" | base64 --decode > local.properties
 
           sed -i -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_STORE_FILE)[[:space:]]*=/d' local.properties
+          sed -i -E '/^[[:space:]]*SENTRY_DSN[[:space:]]*=/d' local.properties
+          if [ -n "${NUVIO_SENTRY_DSN}" ]; then
+            printf '\nSENTRY_DSN=%s\n' "${NUVIO_SENTRY_DSN}" >> local.properties
+          fi
+          if [ -z "${NUVIO_SUPABASE_URL}" ] || [ -z "${NUVIO_SUPABASE_ANON_KEY}" ]; then
+            echo "NUVIO_SUPABASE_URL and NUVIO_SUPABASE_ANON_KEY repository secrets are required." >&2
+            exit 1
+          fi
+          sed -i -E '/^[[:space:]]*NUVIO_SUPABASE_(URL|ANON_KEY)[[:space:]]*=/d' local.properties
+          printf '\nNUVIO_SUPABASE_URL=%s\nNUVIO_SUPABASE_ANON_KEY=%s\n' \
+            "${NUVIO_SUPABASE_URL}" "${NUVIO_SUPABASE_ANON_KEY}" >> local.properties
           printf '\nNUVIO_RELEASE_STORE_FILE=%s\n' "${keystore_path}" >> local.properties
 
           required_properties=(
@@ -205,78 +219,8 @@ jobs:
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: nuvio-${{ needs.prepare.outputs.version }}-android-full-release
+          name: nuviorx-${{ needs.prepare.outputs.version }}-android-full-release
           path: androidApp/build/outputs/apk/full/release/*.apk
-          if-no-files-found: error
-
-  ios:
-    name: Build iOS IPA
-    if: inputs.mode != 'dry-run'
-    needs: prepare
-    runs-on: xcode-27
-    timeout-minutes: 120
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
-      GRADLE_OPTS: -Dfile.encoding=UTF-8
-      KOTLIN_DAEMON_JVMARGS: -Xmx2048M
-      NUVIO_GRADLE_JVMARGS: -Xmx4608M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=768M
-      NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx4608M
-      RELEASE_PROPERTIES_BASE64: ${{ secrets.NUVIO_LOCAL_PROPERTIES_BASE64 }}
-
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v6
-
-      - name: Set up Java
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
-
-      - name: Cache Kotlin Native
-        uses: actions/cache@v5
-        with:
-          path: ~/.konan
-          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}
-          restore-keys: |
-            konan-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Verify Apple toolchain
-        run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-
-      - name: Configure runtime properties
-        run: |
-          printf '%s' "${RELEASE_PROPERTIES_BASE64}" | base64 --decode > local.properties
-          sed -i '' -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_STORE_FILE)[[:space:]]*=/d' local.properties
-
-      - name: Prepare iOS dependencies
-        run: ./scripts/prepare-ios-dependencies.sh
-
-      - name: Build unsigned full IPA
-        run: |
-          (
-            while sleep 60; do
-              echo "::group::Build resources $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-              uptime
-              vm_stat
-              ps -Ao pid,etime,%cpu,rss,command -r | head -n 12 || true
-              echo "::endgroup::"
-            done
-          ) &
-          monitor_pid=$!
-          trap 'kill "${monitor_pid}" 2>/dev/null || true' EXIT
-          ./scripts/build-ios-ipa.sh "${{ needs.prepare.outputs.version }}"
-
-      - name: Upload iOS artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: nuvio-${{ needs.prepare.outputs.version }}-ios-full-release
-          path: build/ios-ipa/*-full-release.ipa
           if-no-files-found: error
 
   release:
@@ -285,7 +229,6 @@ jobs:
     needs:
       - prepare
       - android
-      - ios
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -306,7 +249,7 @@ jobs:
 
       - name: Create GitHub release
         run: |
-          mapfile -t release_files < <(find release-assets -maxdepth 1 -type f \( -name '*.apk' -o -name '*.ipa' \) -print | sort)
+          mapfile -t release_files < <(find release-assets -maxdepth 1 -type f -name '*.apk' -print | sort)
           if (( ${#release_files[@]} == 0 )); then
             echo "No release packages were produced." >&2
             exit 1
@@ -328,16 +271,3 @@ jobs:
             release_args+=(--draft)
           fi
           gh release create "${release_args[@]}" "${release_files[@]}"
-
-  store:
-    name: Update sideload source
-    if: inputs.mode == 'publish'
-    needs:
-      - prepare
-      - release
-    permissions:
-      contents: write
-    uses: ./.github/workflows/update-store-source.yml
-    with:
-      tag: ${{ needs.prepare.outputs.tag }}
-      version: ${{ needs.prepare.outputs.version }}
